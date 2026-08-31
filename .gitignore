@@ -1,1 +1,47 @@
-/target
+# ==============================
+# Rust & Cargo Build Artifacts
+# ==============================
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# ==============================
+# Local Data & Database Storage
+# ==============================
+# Dossiers de données générés (LSM-tree, WAL, SSTables, memtables)
+/data/
+/storage/
+*.db
+*.wal
+*.sst
+*.log
+
+# ==============================
+# Datasets, Benchmarks & Profiling
+# ==============================
+/datasets/
+/benchmarks/data/
+*.csv
+*.parquet
+*.jsonl
+*.prof
+*.flamegraph.svg
+
+# ==============================
+# Environment & Secrets
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# IDEs & System Files
+# ==============================
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
