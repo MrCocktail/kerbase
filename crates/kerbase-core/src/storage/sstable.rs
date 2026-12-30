@@ -18,25 +18,36 @@ struct IndexEntry {
 pub struct SSTable {
     path: PathBuf,
     index: Vec<IndexEntry>,
+    /// Position de fin du bloc de données, où commence l'index.
+    data_end: u64,
 }
 
 impl SSTable {
     /// Charge une SSTable existante depuis le disque.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let index = read_index(&path)?;
+        let (index, data_end) = read_index(&path)
+            .map_err(|error| format!("cannot open sstable '{}': {error}", path.display()))?;
 
-        Ok(Self { path, index })
+        Ok(Self {
+            path,
+            index,
+            data_end,
+        })
     }
 
     /// Écrit une SSTable à partir d'un instantané de MemTable trié.
+    ///
+    /// Les données sont écrites et synchronisées dans un fichier temporaire, puis
+    /// renommées : un crash pendant l'écriture ne laisse jamais de SSTable tronquée.
     pub fn create<P: AsRef<Path>>(path: P, entries: &[(KeyVersion, Value)]) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
 
-        let file = File::create(&path).map_err(|error| error.to_string())?;
+        let temp_path = temp_path_for(&path);
+        let file = File::create(&temp_path).map_err(|error| error.to_string())?;
         let mut writer = BufWriter::new(file);
         let mut index = Vec::new();
         let mut current_offset: u64 = 0;
@@ -66,9 +77,18 @@ impl SSTable {
         writer
             .write_all(&(footer_bytes.len() as u64).to_be_bytes())
             .map_err(|error| error.to_string())?;
-        writer.flush().map_err(|error| error.to_string())?;
+        let file = writer.into_inner().map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
 
-        Ok(Self { path, index })
+        fs::rename(&temp_path, &path).map_err(|error| error.to_string())?;
+        sync_parent_dir(&path).map_err(|error| error.to_string())?;
+
+        Ok(Self {
+            path,
+            index,
+            data_end: current_offset,
+        })
     }
 
     /// Récupère la version la plus récente d'une clé présente dans cette SSTable.
@@ -85,8 +105,11 @@ impl SSTable {
         file.seek(SeekFrom::Start(index_entry.offset))
             .map_err(|error| error.to_string())?;
 
+        // Borne la lecture au bloc de données pour ne jamais décoder l'index comme une entrée.
+        let mut data = file.take(self.data_end.saturating_sub(index_entry.offset));
+
         loop {
-            let record = match read_entry(&mut file) {
+            let record = match read_entry(&mut data) {
                 Ok(Some(record)) => record,
                 Ok(None) => break,
                 Err(error) => return Err(error.to_string()),
@@ -110,6 +133,27 @@ impl SSTable {
             .ok()
             .map(|position| &self.index[position])
     }
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut temp_path = path.as_os_str().to_owned();
+    temp_path.push(".tmp");
+    PathBuf::from(temp_path)
+}
+
+/// Synchronise le répertoire parent pour rendre le renommage durable.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 struct EntryRecord {
@@ -220,7 +264,8 @@ fn encode_index(index: &[IndexEntry]) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-fn read_index(path: &Path) -> Result<Vec<IndexEntry>, String> {
+/// Lit l'index et retourne aussi la position de fin du bloc de données.
+fn read_index(path: &Path) -> Result<(Vec<IndexEntry>, u64), String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     let file_len = metadata.len();
     if file_len < 8 {
@@ -248,7 +293,7 @@ fn read_index(path: &Path) -> Result<Vec<IndexEntry>, String> {
     file.read_exact(&mut footer_bytes)
         .map_err(|error| error.to_string())?;
 
-    parse_index(&footer_bytes)
+    Ok((parse_index(&footer_bytes)?, footer_start))
 }
 
 fn parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>, String> {
