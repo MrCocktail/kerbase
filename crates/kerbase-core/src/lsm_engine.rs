@@ -140,17 +140,17 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_temp_dir() -> PathBuf {
+    fn unique_temp_dir(name: &str) -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time should be after unix epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("kerbase-lsm-test-{timestamp}"))
+        std::env::temp_dir().join(format!("kerbase-lsm-test-{name}-{timestamp}"))
     }
 
     #[test]
     fn supports_time_travel_across_memtable_and_sstable() -> Result<(), String> {
-        let temp_dir = unique_temp_dir();
+        let temp_dir = unique_temp_dir("time-travel");
         let mut engine = LsmEngine::open(&temp_dir)?;
 
         engine.put(b"user:1", b"v1", 10)?;
@@ -181,5 +181,61 @@ mod tests {
         fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())?;
 
         Ok(())
+    }
+
+    #[test]
+    fn reads_before_first_version_of_last_key_after_flush() -> Result<(), String> {
+        let temp_dir = unique_temp_dir("last-key");
+        let mut engine = LsmEngine::open(&temp_dir)?;
+
+        engine.put(b"users:1", b"alice", 1000)?;
+        engine.put(b"users:2", b"bob", 1000)?;
+        engine.force_flush()?;
+
+        assert_eq!(engine.get(b"users:2", 500)?, None);
+        assert_eq!(engine.get(b"users:2", 1000)?, Some(b"bob".to_vec()));
+
+        let reopened = LsmEngine::open(&temp_dir)?;
+        assert_eq!(reopened.get(b"users:2", 500)?, None);
+
+        fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn interrupted_flush_does_not_prevent_reopening() -> Result<(), String> {
+        let temp_dir = unique_temp_dir("interrupted-flush");
+        let mut engine = LsmEngine::open(&temp_dir)?;
+        engine.put(b"k", b"v1", 1)?;
+        engine.force_flush()?;
+
+        // Simule un crash au milieu de l'écriture de la SSTable suivante.
+        let partial = temp_dir.join("sstable-00000000000000000001.sst.tmp");
+        fs::write(&partial, b"abc").map_err(|error| error.to_string())?;
+
+        let mut reopened = LsmEngine::open(&temp_dir)?;
+        assert_eq!(reopened.get(b"k", 1)?, Some(b"v1".to_vec()));
+
+        reopened.put(b"k", b"v2", 2)?;
+        reopened.force_flush()?;
+        assert!(!partial.exists());
+        assert_eq!(
+            LsmEngine::open(&temp_dir)?.get(b"k", 2)?,
+            Some(b"v2".to_vec())
+        );
+
+        fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn corrupted_sstable_error_names_the_file() -> Result<(), String> {
+        let temp_dir = unique_temp_dir("corrupted");
+        fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+        let name = "sstable-00000000000000000000.sst";
+        fs::write(temp_dir.join(name), b"abc").map_err(|error| error.to_string())?;
+
+        let error = LsmEngine::open(&temp_dir).expect_err("corrupted sstable must be reported");
+        assert!(error.contains(name));
+
+        fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
     }
 }
