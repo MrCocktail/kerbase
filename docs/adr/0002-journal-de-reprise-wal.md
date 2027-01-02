@@ -19,7 +19,7 @@ Principe retenu : une écriture va d'abord dans le journal, puis dans la `MemTab
 *Écarté* : un `fsync` périodique (les dernières écritures confirmées peuvent être perdues) et l'absence de `fsync` (aucune garantie en cas de coupure).
 
 ### 2. Format : un enregistrement est un lot atomique
-Un enregistrement contient une ou plusieurs opérations. Il est rejoué en entier ou pas du tout. Une méthode d'écriture par lot permet d'écrire plusieurs opérations avec un seul `fsync`.
+Un enregistrement contient une ou plusieurs opérations. Il est rejoué en entier ou pas du tout. Une méthode d'écriture par lot (`LsmEngine::write`) permet d'écrire plusieurs opérations avec un seul `fsync`.
 
 *Écarté* : une opération par enregistrement, car les transactions auraient imposé un changement de format.
 
@@ -36,6 +36,8 @@ Chaque journal porte le numéro de la SSTable que produira sa `MemTable`. Si la 
 ### 5. Flush automatique à 64 Mio
 Le moteur flushe la `MemTable` lorsque le seuil est atteint. Le seuil vaut 64 Mio par défaut et reste réglable. `force_flush` est conservé.
 
+Le seuil porte sur la taille du journal, qui est connue exactement ; la `MemTable` occupe un peu plus en mémoire. Le flush a lieu au début de l'écriture suivante. S'il échoue, cette écriture est refusée sans avoir été appliquée.
+
 *Écarté* : le flush uniquement manuel, qui laisserait grossir le journal et la `MemTable` sans limite.
 
 ### 6. Une seule ouverture à la fois
@@ -43,8 +45,13 @@ Un verrou sur le répertoire de données fait échouer une deuxième ouverture s
 
 *Écarté* : documenter l'interdiction sans la vérifier.
 
-### 7. Échec de `fsync` : arrêt des écritures
-Après un échec de `fsync`, le moteur refuse toute écriture jusqu'à sa réouverture. Réessayer ne suffit pas : le système peut avoir abandonné les données non écrites et annoncer ensuite un succès.
+### 7. Échec sur le disque : arrêt des écritures
+Après un échec de `fsync`, d'écriture du journal ou de flush, le moteur refuse toute écriture jusqu'à sa réouverture. Les lectures restent possibles.
+
+* **`fsync`** : réessayer ne suffit pas, car le système peut avoir abandonné les données non écrites et annoncer ensuite un succès. Pour la même raison, l'ouverture recopie le journal relu dans un nouveau fichier synchronisé au lieu de continuer l'ancien.
+* **Flush** : s'il échoue après avoir créé la SSTable `N`, le journal `N` sera jugé périmé à la réouverture. Continuer d'y écrire ferait perdre ces écritures.
+
+Une écriture qui a renvoyé une erreur de journal peut réapparaître à la réouverture, si elle avait quand même atteint le disque.
 
 ### 8. Contraintes
 Aucune dépendance n'est ajoutée et aucune signature publique existante n'est modifiée.
@@ -58,6 +65,7 @@ Aucune dépendance n'est ajoutée et aucune signature publique existante n'est m
 
 ### Points négatifs (Compromis & Risques)
 * Chaque `put` attend le disque. Les imports massifs devront passer par l'écriture par lot.
+* L'ouverture réécrit le journal, donc son coût dépend de la taille de celui-ci.
 * Sans compaction, le flush automatique accumule des SSTables, ce qui ralentit peu à peu les lectures.
 * Si le tout dernier enregistrement confirmé est corrompu sur le disque, il peut être impossible de le distinguer d'une écriture interrompue. Il serait alors retiré.
 * Le verrou demande Rust 1.89 ou plus récent. Le code qui rouvre une base doit d'abord fermer le moteur précédent.

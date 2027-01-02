@@ -1,14 +1,14 @@
 # Task 003: Journal de reprise (WAL)
 
-> **Statut** : plan à valider. Aucun code avant l'accord de David.
+> **Statut** : plan validé le 2027-01-01. Partie A (durabilité) réalisée, partie B (flush automatique) à faire.
 
 ## Context & Objective
 Rendre durable toute écriture confirmée par `LsmEngine`, selon les décisions de l'[ADR 2](../../docs/adr/0002-journal-de-reprise-wal.md).
 
 ---
 
-## Précisions à valider avec ce plan
-Ces points complètent l'ADR et y seront reportés une fois validés.
+## Précisions validées avec ce plan
+Ces points ont été reportés dans l'ADR.
 
 1. **Arrêt des écritures élargi.** L'ADR le prévoit après un échec de `fsync`. Le plan l'applique à tout échec d'écriture du journal ou de flush. Par exemple, si un flush échoue juste après avoir créé la SSTable `N`, continuer d'écrire dans le journal `N` ferait perdre ces écritures à la réouverture, puisque ce journal serait jugé périmé. Les lectures restent possibles.
 2. **Résultat incertain après une erreur.** Une écriture qui renvoie une erreur de journal peut réapparaître après réouverture, si elle avait quand même atteint le disque.
@@ -68,7 +68,7 @@ Un crash avant la fin de l'étape 1 laisse le journal `N` à rejouer. Après, la
 2. Charger les SSTables. Le journal attendu porte le numéro `next_sstable_id`.
 3. Supprimer les journaux de numéro inférieur, et refuser l'ouverture s'il en existe un de numéro supérieur : une SSTable manque.
 4. Rejouer le journal attendu, ou le créer s'il n'existe pas. Une base antérieure au WAL s'ouvre donc sans migration.
-5. Synchroniser le journal rejoué avant d'accepter des lectures, car un crash de Kerbase a pu laisser un enregistrement complet mais pas encore synchronisé.
+5. Recopier la partie valide du journal rejoué dans un nouveau fichier synchronisé, puis renommé, avant d'accepter des lectures. Un crash de Kerbase a pu laisser un enregistrement complet mais pas encore synchronisé et, après un échec de `fsync`, resynchroniser le même fichier ne garantirait rien.
 
 **Traitement d'une anomalie.** Une écriture non confirmée est toujours la dernière du journal. On en déduit la règle suivante :
 
@@ -80,24 +80,24 @@ Un crash avant la fin de l'étape 1 laisse le journal `N` à rejouer. Après, la
 | En-tête invalide | Un enregistrement valide existe plus loin | Refuser l'ouverture |
 | CRC valides, contenu indécodable | Toujours | Refuser l'ouverture |
 
-L'erreur de refus indique le fichier et la position. Après une troncature, le fichier est synchronisé.
+L'erreur de refus indique le fichier et la position. La troncature se fait lors de la recopie de l'étape 5 : un journal refusé n'est jamais modifié.
 
 ---
 
 ## Étapes
 
-### PR A : durabilité
+### Partie A : durabilité (réalisée)
 1. Extraire l'encodage des entrées dans `storage/codec.rs` et ajouter le CRC-32 (`storage/crc32.rs`).
 2. Écrire `storage/wal.rs` : création, ajout, relecture, réparation de la fin.
 3. Ajouter le verrou, et `rust-version = "1.89"` dans les `Cargo.toml` des crates. Adapter les trois tests qui rouvrent une base encore ouverte.
 4. Brancher le journal dans `LsmEngine` : ouverture, écriture, flush, arrêt des écritures.
 5. Ajouter `WriteBatch` et `LsmEngine::write`.
 
-### PR B : flush automatique
+### Partie B : flush automatique
 1. Ajouter `EngineOptions`, `open_with_options` et le seuil.
 2. Ajouter un petit exemple qui mesure le débit de `put` seul et par lot, à lancer sur le ThinkPad.
 
-La PR A est utilisable seule : le journal grossit alors jusqu'au prochain `force_flush`, comme la `MemTable` aujourd'hui.
+La partie A est utilisable seule : le journal grossit alors jusqu'au prochain `force_flush`, comme la `MemTable` aujourd'hui.
 
 ---
 
@@ -111,7 +111,7 @@ La PR A est utilisable seule : le journal grossit alors jusqu'au prochain `force
 * **Échec d'écriture** : l'écriture en erreur n'est pas visible, les suivantes sont refusées et les lectures fonctionnent.
 * **Verrou** : la deuxième ouverture échoue, puis réussit une fois le premier moteur fermé.
 * **Compatibilité** : une base contenant seulement des SSTables s'ouvre normalement.
-* **Seuil** (PR B) : le flush se déclenche et toutes les données restent lisibles.
+* **Seuil** (partie B) : le flush se déclenche et toutes les données restent lisibles.
 
 Une vraie coupure de courant n'est pas couverte par ces tests : ils reproduisent l'état des fichiers qu'elle peut laisser.
 
