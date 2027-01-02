@@ -23,6 +23,7 @@ const RECORD_HEADER_LEN: usize = 12;
 pub(crate) struct Wal {
     path: PathBuf,
     file: File,
+    len: u64,
 }
 
 impl Wal {
@@ -54,7 +55,14 @@ impl Wal {
         self.file
             .write_all(record)
             .and_then(|()| self.file.sync_data())
-            .map_err(|error| format!("cannot write wal '{}': {error}", self.path.display()))
+            .map_err(|error| format!("cannot write wal '{}': {error}", self.path.display()))?;
+        self.len += record.len() as u64;
+        Ok(())
+    }
+
+    /// Taille du fichier journal en octets.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     /// Chemin du fichier journal.
@@ -80,6 +88,7 @@ impl Wal {
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            len: (FILE_HEADER.len() + records.len()) as u64,
         })
     }
 

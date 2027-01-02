@@ -7,12 +7,29 @@ use crate::storage::{MemTable, SSTable, Value, WriteBatch};
 
 const LOCK_FILE: &str = "LOCK";
 
+/// Réglages d'un moteur, à passer à [`LsmEngine::open_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineOptions {
+    /// Taille du journal, en octets, à partir de laquelle la MemTable est flushée
+    /// automatiquement. Vaut 64 Mio par défaut.
+    pub flush_threshold_bytes: u64,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            flush_threshold_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
 /// Moteur LSM minimal orchestrant le journal, les écritures mémoire et les SSTables.
 ///
 /// Une base ne peut être ouverte que par un seul moteur à la fois.
 #[derive(Debug)]
 pub struct LsmEngine {
     data_dir: PathBuf,
+    options: EngineOptions,
     memtable: MemTable,
     /// Journal de la MemTable courante, de numéro `next_sstable_id`.
     wal: Wal,
@@ -25,11 +42,19 @@ pub struct LsmEngine {
 }
 
 impl LsmEngine {
-    /// Ouvre ou crée un répertoire de base de données Kerbase.
+    /// Ouvre ou crée un répertoire de base de données Kerbase, avec les réglages par défaut.
     ///
     /// Les écritures confirmées mais pas encore flushées sont relues depuis le journal.
     /// L'ouverture échoue si la base est déjà ouverte ou si un fichier est corrompu.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::open_with_options(path, EngineOptions::default())
+    }
+
+    /// Comme [`LsmEngine::open`], avec des réglages choisis par l'appelant.
+    pub fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        options: EngineOptions,
+    ) -> Result<Self, String> {
         let data_dir = path.as_ref().to_path_buf();
         create_data_dir(&data_dir)?;
         let lock = lock_data_dir(&data_dir)?;
@@ -85,6 +110,7 @@ impl LsmEngine {
 
         Ok(Self {
             data_dir,
+            options,
             memtable,
             wal,
             sstables,
@@ -117,6 +143,9 @@ impl LsmEngine {
     /// Au retour de `Ok`, le lot est sur le disque et survit à un crash. Si l'écriture du
     /// journal échoue, le lot n'est pas visible et le moteur refuse toute écriture jusqu'à sa
     /// réouverture. Le lot peut alors réapparaître s'il avait quand même atteint le disque.
+    ///
+    /// Si le journal a atteint le seuil de flush, la MemTable est d'abord flushée. Si ce flush
+    /// échoue, le lot est refusé sans avoir été appliqué.
     pub fn write(&mut self, batch: WriteBatch) -> Result<(), String> {
         self.ensure_writable()?;
         if batch.is_empty() {
@@ -124,6 +153,10 @@ impl LsmEngine {
         }
 
         let record = wal::encode_record(batch.entries())?;
+        if self.wal.len() >= self.options.flush_threshold_bytes {
+            self.force_flush()?;
+        }
+
         let appended = self.wal.append(&record);
         self.stop_writes_on_error(appended)?;
 
@@ -280,7 +313,7 @@ fn parse_file_id(path: &Path, prefix: &str, suffix: &str) -> Result<u64, String>
 
 #[cfg(test)]
 mod tests {
-    use super::{LsmEngine, WriteBatch, wal_path};
+    use super::{EngineOptions, LsmEngine, WriteBatch, wal_path};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -570,6 +603,61 @@ mod tests {
         let mut engine = LsmEngine::open(&temp_dir)?;
         assert_eq!(engine.get(b"a", 1)?, Some(b"v".to_vec()));
         engine.put(b"b", b"v", 1)?;
+
+        fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn flushes_automatically_once_the_threshold_is_reached() -> Result<(), String> {
+        let temp_dir = unique_temp_dir("auto-flush");
+        let options = EngineOptions {
+            flush_threshold_bytes: 200,
+        };
+        let mut engine = LsmEngine::open_with_options(&temp_dir, options.clone())?;
+
+        // En-tête de 8 octets, puis 134 octets par écriture : le seuil est atteint à la deuxième.
+        engine.put(b"k", &[0; 100], 1)?;
+        engine.put(b"k", &[1; 100], 2)?;
+        assert!(engine.sstables.is_empty());
+        engine.put(b"k", &[2; 100], 3)?;
+        assert_eq!(engine.sstables.len(), 1);
+        engine.put(b"k", &[3; 100], 4)?;
+        assert_eq!(engine.sstables.len(), 1);
+        drop(engine);
+
+        // Le journal relu compte aussi dans le seuil.
+        let mut engine = LsmEngine::open_with_options(&temp_dir, options)?;
+        engine.put(b"k", &[4; 100], 5)?;
+        assert_eq!(engine.sstables.len(), 2);
+
+        for timestamp in 1..=5u8 {
+            assert_eq!(
+                engine.get(b"k", u64::from(timestamp))?,
+                Some(vec![timestamp - 1; 100])
+            );
+        }
+
+        fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn failed_automatic_flush_rejects_the_write() -> Result<(), String> {
+        let temp_dir = unique_temp_dir("auto-flush-failure");
+        let options = EngineOptions {
+            flush_threshold_bytes: 1,
+        };
+        let mut engine = LsmEngine::open_with_options(&temp_dir, options)?;
+        engine.put(b"a", b"v", 1)?;
+
+        let blocker = wal_path(&temp_dir, 1);
+        fs::create_dir(&blocker).map_err(|error| error.to_string())?;
+        assert!(engine.put(b"b", b"v", 1).is_err());
+        drop(engine);
+        fs::remove_dir(&blocker).map_err(|error| error.to_string())?;
+
+        let engine = LsmEngine::open(&temp_dir)?;
+        assert_eq!(engine.get(b"a", 1)?, Some(b"v".to_vec()));
+        assert_eq!(engine.get(b"b", 1)?, None);
 
         fs::remove_dir_all(&temp_dir).map_err(|error| error.to_string())
     }
