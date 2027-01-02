@@ -1,6 +1,6 @@
 # Task 003: Journal de reprise (WAL)
 
-> **Statut** : plan validé le 2027-01-01. Partie A (durabilité) réalisée, partie B (flush automatique) à faire.
+> **Statut** : plan validé le 2027-01-01. Parties A (durabilité) et B (flush automatique) réalisées.
 
 ## Context & Objective
 Rendre durable toute écriture confirmée par `LsmEngine`, selon les décisions de l'[ADR 2](../../docs/adr/0002-journal-de-reprise-wal.md).
@@ -93,9 +93,10 @@ L'erreur de refus indique le fichier et la position. La troncature se fait lors 
 4. Brancher le journal dans `LsmEngine` : ouverture, écriture, flush, arrêt des écritures.
 5. Ajouter `WriteBatch` et `LsmEngine::write`.
 
-### Partie B : flush automatique
+### Partie B : flush automatique (réalisée)
 1. Ajouter `EngineOptions`, `open_with_options` et le seuil.
-2. Ajouter un petit exemple qui mesure le débit de `put` seul et par lot, à lancer sur le ThinkPad.
+2. Ajouter un petit exemple qui mesure le débit de `put` seul et par lot, à lancer sur le ThinkPad :
+   `cargo run --release -p kerbase-core --example write_throughput`.
 
 La partie A est utilisable seule : le journal grossit alors jusqu'au prochain `force_flush`, comme la `MemTable` aujourd'hui.
 
