@@ -1,10 +1,16 @@
 //! Types de stockage fondamentaux pour le moteur LSM minimal.
 
+mod codec;
+mod crc32;
+pub(crate) mod files;
 mod memtable;
 mod sstable;
+pub(crate) mod wal;
+mod write_batch;
 
 pub use memtable::MemTable;
 pub use sstable::SSTable;
+pub use write_batch::WriteBatch;
 
 use std::cmp::Ordering;
 
